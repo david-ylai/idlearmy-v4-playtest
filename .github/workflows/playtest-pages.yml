@@ -1,0 +1,113 @@
+name: Publish IDLEARMY V4 playtest
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  schedule:
+    - cron: '23 * * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: v4-playtest-pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pages: read
+    outputs:
+      changed: ${{ steps.source.outputs.changed }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: david-ylai/TIDE
+          ref: nightly/idlearmy-v4-v01
+          persist-credentials: false
+      - name: Identify the exact source checkout
+        id: source
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          sha="$(git rev-parse HEAD)"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          published=""
+          if [ "$EVENT" = schedule ]; then
+            published="$(curl -fsS --max-time 20 'https://david-ylai.github.io/idlearmy-v4-playtest/playtest-build.json' | jq -r '.commit' || true)"
+          fi
+          if [ "$sha" = "$published" ]; then
+            echo 'changed=false' >> "$GITHUB_OUTPUT"
+          else
+            echo 'changed=true' >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+        if: steps.source.outputs.changed == 'true'
+        with:
+          node-version: '24'
+          cache: npm
+      - uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6
+        if: steps.source.outputs.changed == 'true'
+        id: pages
+      - name: Build V4 for the independent Pages path
+        if: steps.source.outputs.changed == 'true'
+        env:
+          BASE_PATH: ${{ steps.pages.outputs.base_path }}
+          SOURCE_SHA: ${{ steps.source.outputs.sha }}
+          VITE_V3_RETURN_URL: https://david-ylai.github.io/TIDE/
+          VITE_V4_PLAYTEST: '1'
+        run: |
+          npm ci
+          npm run build -- --base "$BASE_PATH/"
+          node --input-type=module <<'JS'
+          import assert from 'node:assert/strict';
+          import { readFileSync, writeFileSync } from 'node:fs';
+          const entry = 'dist/index.html';
+          const html = readFileSync(entry, 'utf8');
+          const base = process.env.BASE_PATH;
+          assert.equal(base, '/idlearmy-v4-playtest');
+          assert.ok(html.includes('src="' + base + '/assets/'));
+          writeFileSync(entry, html.replace(/<title>[^<]*<\/title>/, '<title>IDLEARMY V4 Playtest</title>'));
+          writeFileSync('dist/playtest-build.json', JSON.stringify({
+            commit: process.env.SOURCE_SHA,
+            branch: 'nightly/idlearmy-v4-v01'
+          }) + '\n');
+          JS
+      - name: Install the mobile smoke test browser
+        if: steps.source.outputs.changed == 'true'
+        run: npx playwright install --with-deps chromium
+      - name: Check the built pages in touch viewports
+        if: steps.source.outputs.changed == 'true'
+        env:
+          BASE_PATH: ${{ steps.pages.outputs.base_path }}
+          IDLEARMY_EXPECTED_SHA: ${{ steps.source.outputs.sha }}
+        run: |
+          node node_modules/vite/bin/vite.js preview --base "$BASE_PATH/" --host 127.0.0.1 --port 4173 --strictPort &
+          preview=$!
+          trap 'kill "$preview" 2>/dev/null || true' EXIT
+          local_url="http://127.0.0.1:4173$BASE_PATH/"
+          curl -fsS --retry 10 --retry-delay 1 --retry-connrefused "$local_url" > /dev/null
+          IDLEARMY_URL="$local_url" node scripts/audit-idlearmy-mobile.mjs
+      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5
+        if: steps.source.outputs.changed == 'true'
+        with:
+          path: dist
+
+  deploy:
+    needs: build
+    if: needs.build.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5
+        id: deployment
